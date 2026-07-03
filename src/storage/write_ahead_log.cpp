@@ -393,11 +393,13 @@ void SerializeIndex(AttachedDatabase &db, WriteAheadLogSerializer &serializer, T
 		options["v1_0_0_storage"] = v1_0_0_storage;
 	}
 
-	for (auto &index : list.Indexes()) {
-		if (name == index.GetIndexName()) {
+	for (auto &entry : list.IndexEntries()) {
+		lock_guard<mutex> guard(entry.lock);
+		const auto index = entry.PinIndex();
+		if (name == index->GetIndexName()) {
 			// We never write an unbound index to the WAL.
-			D_ASSERT(index.IsBound());
-			const auto &info = index.Cast<BoundIndex>().SerializeToWAL(options);
+			D_ASSERT(index->IsBound());
+			const auto &info = index->Cast<BoundIndex>().SerializeToWAL(options);
 			serializer.WriteProperty(102, "index_storage_info", info);
 			serializer.WriteList(103, "index_storage", info.buffers.size(), [&](Serializer::List &list, idx_t i) {
 				auto &buffers = info.buffers[i];
