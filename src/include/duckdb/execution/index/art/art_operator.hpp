@@ -8,8 +8,10 @@
 
 #pragma once
 
+#include "duckdb/common/optional.hpp"
 #include "duckdb/execution/index/art/art_key.hpp"
 #include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/art/const_prefix_handle.hpp"
 #include "duckdb/execution/index/art/prefix.hpp"
 #include "duckdb/execution/index/art/leaf.hpp"
 #include "duckdb/execution/index/art/base_node.hpp"
@@ -19,47 +21,41 @@ namespace duckdb {
 //! ARTOperator provides functionality for different ART operations.
 class ARTOperator {
 public:
-	//! Lookup returns a pointer to the leaf matching the key,
-	//! or nullptr, if no such leaf exists.
-	static unsafe_optional_ptr<const Node> Lookup(ART &art, const Node &node, const ARTKey &key, idx_t depth) {
-		reference<const Node> ref(node);
+	//! Lookup returns a Node Pointer by value matching the key, or empty optional if no such leaf exists.
+	static optional<Node> Lookup(ART &art, const Node &node, const ARTKey &key, idx_t depth) {
+		Node current(node);
 
-		while (ref.get().HasMetadata()) {
-			// Return the leaf.
-			if (ref.get().IsAnyLeaf() || ref.get().GetGateStatus() == GateStatus::GATE_SET) {
-				return unsafe_optional_ptr<const Node>(ref.get());
+		while (current.HasMetadata()) {
+			if (current.IsAnyLeaf() || current.GetGateStatus() == GateStatus::GATE_SET) {
+				return current;
 			}
 
-			// Traverse the prefix.
-			if (ref.get().GetType() == NType::PREFIX) {
-				Prefix prefix(art, ref.get());
-				for (idx_t i = 0; i < prefix.data[art.PrefixCount()]; i++) {
-					if (prefix.data[i] != key[depth]) {
-						// The key and the prefix don't match.
-						return nullptr;
+			if (current.GetType() == NType::PREFIX) {
+				ConstNodeHandle handle(art, current);
+				auto data = handle.GetPtr();
+				auto child = ConstPrefixHandle::ChildRef(art, handle);
+				for (idx_t i = 0; i < data[art.PrefixCount()]; i++) {
+					if (data[i] != key[depth]) {
+						return nullopt;
 					}
 					depth++;
 				}
-				ref = *prefix.ptr;
+				current = child;
 				continue;
 			}
 
-			// Get the child node.
 			D_ASSERT(depth < key.len);
-			auto child = ref.get().GetChild(art, key[depth]);
-
-			// No child at the key byte, return nullptr.
-			if (!child) {
-				return nullptr;
+			auto child = current.GetChildNode(art, key[depth]);
+			if (!child.HasMetadata()) {
+				return nullopt;
 			}
 
-			// Continue in the child.
-			ref = *child;
-			D_ASSERT(ref.get().HasMetadata());
+			current = child;
+			D_ASSERT(current.HasMetadata());
 			depth++;
 		}
 
-		return nullptr;
+		return nullopt;
 	}
 
 	//! LookupInLeaf returns true if the rowid is in the leaf:
