@@ -1,10 +1,32 @@
 #include "duckdb/common/enums/debug_verification_mode.hpp"
+#include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/expression_executor/bitmap_comparison.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 
 namespace duckdb {
+
+namespace {
+
+bool IsSafeAutoVecArithmetic(const BoundFunctionExpression &expr) {
+	auto name = expr.Function().GetName();
+	if (name != "+" && name != "-" && name != "*") {
+		return false;
+	}
+	if (!BitmapCmpTypeSupported(expr.GetReturnType().InternalType())) {
+		return false;
+	}
+	for (auto &child : expr.GetChildren()) {
+		if (!BitmapCmpTypeSupported(child->GetReturnType().InternalType())) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
 
 ExecuteFunctionState::ExecuteFunctionState(const Expression &expr, ExpressionExecutorState &root)
     : ExpressionState(expr, root) {
@@ -17,24 +39,25 @@ ExecuteFunctionState::ExecuteFunctionState(const Expression &expr, ExpressionExe
 		return; // FIXME: get this working for STRUCT
 	}
 
-	// Set input_col_idx accordingly, marking the expression as eligible for dictionary optimization
+	// Mark non-constant inputs that may be eligible for dictionary optimization.
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_FUNCTION: {
 		auto &bound_function = expr.Cast<BoundFunctionExpression>();
 		auto &children = bound_function.GetChildren();
+		bool eligible = true;
 		for (idx_t child_idx = 0; child_idx < children.size(); child_idx++) {
 			auto &child = *children[child_idx];
 			if (child.IsFoldable()) {
 				continue; // Constant
 			}
-			if (input_col_idx.IsValid()) {
-				input_col_idx.SetInvalid(); // Found more than 1 non-constant
+			if (child.GetReturnType().InternalType() == PhysicalType::STRUCT) {
+				eligible = false; // FIXME
 				break;
 			}
-			if (child.GetReturnType().InternalType() == PhysicalType::STRUCT) {
-				break; // FIXME
-			}
-			input_col_idx = child_idx;
+			dictionary_input_indices.push_back(child_idx);
+		}
+		if (!eligible || (dictionary_input_indices.size() > 1 && !IsSafeAutoVecArithmetic(bound_function))) {
+			dictionary_input_indices.clear();
 		}
 		break;
 	}
@@ -46,30 +69,58 @@ ExecuteFunctionState::ExecuteFunctionState(const Expression &expr, ExpressionExe
 ExecuteFunctionState::~ExecuteFunctionState() {
 }
 
+bool ExecuteFunctionState::DictionaryExecutionPossible(DataChunk &args) const {
+	return !dictionary_input_indices.empty() &&
+	       args.data[dictionary_input_indices[0]].GetVectorType() == VectorType::DICTIONARY_VECTOR;
+}
+
 bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExpression &expr, DataChunk &args,
                                                           ExpressionState &state, Vector &result) {
 	static constexpr idx_t MAX_DICTIONARY_SIZE_THRESHOLD = 20000;
 	static constexpr double CHUNK_FILL_RATIO_THRESHOLD = 0.5;
 
-	if (!input_col_idx.IsValid()) {
+	if (dictionary_input_indices.empty()) {
 		return false; // This expression is not eligible for dictionary optimization
 	}
 
 	// Figure out if we can do the optimization
-	const auto &unary_input = args.data[input_col_idx.GetIndex()];
-	if (unary_input.GetVectorType() != VectorType::DICTIONARY_VECTOR) {
+	const auto first_input_idx = dictionary_input_indices[0];
+	const auto &first_input = args.data[first_input_idx];
+	if (first_input.GetVectorType() != VectorType::DICTIONARY_VECTOR) {
 		return false; // Not a dictionary
 	}
 
-	const auto input_dictionary_size_opt = DictionaryVector::DictionarySize(unary_input);
-	const auto &input_dictionary_id = DictionaryVector::DictionaryId(unary_input);
-	if (!input_dictionary_size_opt.IsValid() || input_dictionary_id.empty()) {
+	const auto input_dictionary_size_opt = DictionaryVector::DictionarySize(first_input);
+	const auto &first_dictionary_id = DictionaryVector::DictionaryId(first_input);
+	if (!input_dictionary_size_opt.IsValid() || first_dictionary_id.empty()) {
 		return false; // Not a dictionary that comes from storage
 	}
+	string input_dictionary_id = first_dictionary_id;
 
 	const auto input_dictionary_size = input_dictionary_size_opt.GetIndex();
 	if (input_dictionary_size >= MAX_DICTIONARY_SIZE_THRESHOLD) {
 		return false; // Dictionary is too large, bail
+	}
+
+	auto &input_sel = DictionaryVector::SelVector(first_input);
+	for (idx_t idx = 1; idx < dictionary_input_indices.size(); idx++) {
+		const auto &input = args.data[dictionary_input_indices[idx]];
+		if (input.GetVectorType() != VectorType::DICTIONARY_VECTOR) {
+			return false;
+		}
+		const auto dictionary_size_opt = DictionaryVector::DictionarySize(input);
+		if (!dictionary_size_opt.IsValid() || dictionary_size_opt.GetIndex() != input_dictionary_size) {
+			return false;
+		}
+		const auto &dictionary_id = DictionaryVector::DictionaryId(input);
+		if (dictionary_id.empty()) {
+			return false;
+		}
+		if (!SelectionVector::SameSelection(input_sel, DictionaryVector::SelVector(input))) {
+			return false;
+		}
+		input_dictionary_id += "\n";
+		input_dictionary_id += dictionary_id;
 	}
 
 	if (!output_dictionary || current_input_dictionary_id != input_dictionary_id) {
@@ -90,7 +141,14 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
 		DataChunk input_chunk;
 		input_chunk.InitializeEmpty(args.GetTypes());
 		for (idx_t col_idx = 0; col_idx < args.ColumnCount(); col_idx++) {
-			if (col_idx != input_col_idx.GetIndex()) {
+			bool dictionary_input = false;
+			for (auto input_idx : dictionary_input_indices) {
+				if (input_idx == col_idx) {
+					dictionary_input = true;
+					break;
+				}
+			}
+			if (!dictionary_input) {
 				input_chunk.data[col_idx].Reference(args.data[col_idx]);
 			}
 		}
@@ -100,8 +158,10 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
 			const auto count = MinValue<idx_t>(input_dictionary_size - offset, STANDARD_VECTOR_SIZE);
 
 			// Offset the input dictionary
-			Vector offset_input(DictionaryVector::Child(unary_input), offset, offset + count);
-			input_chunk.data[input_col_idx.GetIndex()].Reference(offset_input);
+			for (auto input_idx : dictionary_input_indices) {
+				Vector offset_input(DictionaryVector::Child(args.data[input_idx]), offset, offset + count);
+				input_chunk.data[input_idx].Reference(offset_input);
+			}
 			input_chunk.SetChildCardinality(count);
 
 			// Execute, storing the result in an intermediate vector, and copying it to the output dictionary
@@ -112,7 +172,7 @@ bool ExecuteFunctionState::TryExecuteDictionaryExpression(const BoundFunctionExp
 	}
 
 	// Result references the dictionary
-	result.Dictionary(output_dictionary, DictionaryVector::SelVector(unary_input), args.size());
+	result.Dictionary(output_dictionary, DictionaryVector::SelVector(first_input), args.size());
 
 	return true;
 }
@@ -196,8 +256,8 @@ static void ExecuteConstantSelectFunction(const BoundFunctionExpression &expr, D
 
 void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, ExpressionState *state,
                                  const SelectionVector *sel, idx_t count, Vector &result) {
-	state->intermediate_chunk.Reset();
 	auto &arguments = state->intermediate_chunk;
+	arguments.Reset();
 	// if the input is constant and there function is non-volatile we only need to run it on one value
 	bool all_constant = true;
 	if (expr.Function().GetStability() == FunctionStability::VOLATILE) {
@@ -228,6 +288,7 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 
 	auto &execute_function_state = state->Cast<ExecuteFunctionState>();
 	auto dictionary_executed = expr.Function().HasFunctionCallback() && !all_constant &&
+	                           execute_function_state.DictionaryExecutionPossible(arguments) &&
 	                           execute_function_state.TryExecuteDictionaryExpression(expr, arguments, *state, result);
 	if (!dictionary_executed) {
 		if (expr.Function().HasFunctionCallback()) {
@@ -255,12 +316,23 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 
 idx_t ExpressionExecutor::Select(const BoundFunctionExpression &expr, ExpressionState *state,
                                  const SelectionVector *sel, idx_t count, SelectionVector *true_sel,
-                                 SelectionVector *false_sel) {
+                                 SelectionVector *false_sel, SelectionResult *bitmap_sel) {
 	if (!expr.Function().HasSelectCallback()) {
 		return DefaultSelect(expr, state, sel, count, true_sel, false_sel);
 	}
-	state->intermediate_chunk.Reset();
+#ifndef DUCKDB_SMALLER_BINARY
+	// Fast path: a `flat_ref <cmp> const` comparison over the identity selection produces a bitmap straight
+	// from the input chunk, skipping the per-node intermediate-vector machinery below. Any select caller
+	// (scan filters, PhysicalFilter, joins) benefits; non-matching shapes fall through.
+	if (bitmap_sel && chunk && !false_sel && (!sel || !sel->IsSet())) {
+		idx_t result;
+		if (TrySelectComparisonFromChunk(expr, *chunk, count, *bitmap_sel, result)) {
+			return result;
+		}
+	}
+#endif
 	auto &arguments = state->intermediate_chunk;
+	arguments.Reset();
 	bool all_constant = true;
 	if (expr.Function().GetStability() == FunctionStability::VOLATILE) {
 		all_constant = false;
@@ -300,11 +372,11 @@ idx_t ExpressionExecutor::Select(const BoundFunctionExpression &expr, Expression
 		return SelectBooleanResult(result, sel, count, true_sel, false_sel);
 	}
 	auto &execute_function_state = state->Cast<ExecuteFunctionState>();
-	if (expr.Function().HasFunctionCallback()) {
+	// Only take the dictionary fast path when an input is actually a dictionary; otherwise we would allocate
+	// a throwaway boolean result and probe per vector for nothing (the common flat-column filter case).
+	if (expr.Function().HasFunctionCallback() && execute_function_state.DictionaryExecutionPossible(arguments)) {
 		Vector result(LogicalType::BOOLEAN);
-		auto dictionary_executed =
-		    execute_function_state.TryExecuteDictionaryExpression(expr, arguments, *state, result);
-		if (dictionary_executed) {
+		if (execute_function_state.TryExecuteDictionaryExpression(expr, arguments, *state, result)) {
 			return SelectBooleanResult(result, sel, count, true_sel, false_sel);
 		}
 	}
